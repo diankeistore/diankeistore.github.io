@@ -44,6 +44,43 @@ const DB = {
   },
   async verify(pass) { return !!(await this._open(localStorage.getItem(this.LS), pass)); },
   lock() { this.key = null; this.data = null; },
+
+  // ---- sesi: bertahan saat refresh (sessionStorage, hilang saat tab ditutup) ----
+  SS: 'diankei_sess',
+  async remember() {
+    if (!this.key) return;
+    sessionStorage.setItem(this.SS, JSON.stringify({ k: await Cry.exportKey(this.key), t: Date.now() }));
+  },
+  touch() {
+    try { const o = JSON.parse(sessionStorage.getItem(this.SS)); if (o) { o.t = Date.now(); sessionStorage.setItem(this.SS, JSON.stringify(o)); } } catch (e) { }
+  },
+  forget() { sessionStorage.removeItem(this.SS); },
+  async resume(maxIdleMs) {
+    try {
+      const o = JSON.parse(sessionStorage.getItem(this.SS) || 'null');
+      if (!o || Date.now() - o.t > maxIdleMs) { this.forget(); return false; }
+      const v = JSON.parse(localStorage.getItem(this.LS));
+      const key = await Cry.importKey(o.k);
+      this.data = await Cry.decrypt(key, v.iv, v.data);
+      this.key = key; this.salt = Cry.unb64(v.salt); this.ITER = v.iter;
+      return true;
+    } catch (e) { this.forget(); return false; }
+  },
+
+  // salinan terenkripsi TANPA token GitHub (untuk push / backup)
+  async exportSafe() {
+    const d = JSON.parse(JSON.stringify(this.data)); delete d.settings.gh;
+    const e = await Cry.encrypt(this.key, d);
+    return JSON.stringify({ v: 1, iter: this.ITER, salt: Cry.b64(this.salt), ...e });
+  },
+  // perangkat baru: ambil data terenkripsi dari situs sendiri (data/db.enc.json) bila ada
+  async pullInitial() {
+    try {
+      const r = await fetch('data/db.enc.json', { cache: 'no-store' }); if (!r.ok) return;
+      const t = await r.text(), v = JSON.parse(t);
+      if (v && v.salt && v.iv && v.data) localStorage.setItem(this.LS, t);
+    } catch (e) { }
+  },
   async changePass(p) { await this._q; await this.create(p, this.data); },
   exportText() { return localStorage.getItem(this.LS); },
   async importText(text, pass) {

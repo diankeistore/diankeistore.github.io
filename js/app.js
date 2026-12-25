@@ -59,14 +59,16 @@ function addCash({ date = today(), account, type, amount, category, note = '', r
 const outstanding = t => DB.data.debts.filter(d => d.type === t).reduce((a, d) => a + sisa(d), 0);
 
 /* ===================== Auth ===================== */
-let fails = 0, lockUntil = 0, idleT;
+let fails = 0, lockUntil = 0, idleT, lastTouch = 0;
+const IDLE_MS = 10 * 60 * 1000;
 
 async function boot() {
   if (!window.crypto || !crypto.subtle) {
     $('#loginErr').text('Browser tidak mendukung enkripsi (butuh HTTPS).'); $('#loginBtn').prop('disabled', true); return;
   }
+  if (!DB.exists()) await DB.pullInitial();              // perangkat baru: ambil data dari repo bila ada
   if (!DB.exists()) await DB.create(DB.DEFAULT_PASS);   // pertama kali: buat brankas dengan passcode awal
-  DB.lock();
+  if (await DB.resume(IDLE_MS)) enterApp();             // refresh halaman tidak minta login lagi
 }
 $('#loginForm').on('submit', async e => {
   e.preventDefault();
@@ -80,6 +82,7 @@ $('#loginForm').on('submit', async e => {
     $('#loginErr').text('Passcode salah.'); $('#pass').val('').focus(); return;
   }
   fails = 0; $('#loginErr').text(''); $('#pass').val('');
+  await DB.remember();
   enterApp();
 });
 function enterApp() {
@@ -87,11 +90,15 @@ function enterApp() {
   buildNav(); route(); resetIdle();
 }
 function lock() {
-  DB.lock(); App.cart = [];
+  DB.lock(); DB.forget(); App.cart = [];
   $('#app').addClass('d-none'); $('#login').removeClass('d-none'); $('#view').empty();
   clearTimeout(idleT); $('#pass').focus();
 }
-function resetIdle() { clearTimeout(idleT); if (DB.key) idleT = setTimeout(lock, 10 * 60 * 1000); }
+function resetIdle() {
+  clearTimeout(idleT); if (!DB.key) return;
+  idleT = setTimeout(lock, IDLE_MS);
+  if (Date.now() - lastTouch > 30000) { lastTouch = Date.now(); DB.touch(); }
+}
 $(document).on('mousemove keydown click touchstart', () => { if (DB.key) resetIdle(); });
 
 /* ===================== Router ===================== */
@@ -118,7 +125,7 @@ function route() {
 function topKas() { $('#topKas').text(rp(DB.bal('kecil') + DB.bal('besar'))); }
 $(window).on('hashchange', route);
 $(document).on('click', '#nav .nav-link', () => { const o = bootstrap.Offcanvas.getInstance('#side'); if (o) o.hide(); });
-const persist = async () => { await DB.save(); topKas(); };
+const persist = async () => { await DB.save(); topKas(); GH.touch(); };
 
 /* ===================== Views ===================== */
 const Views = {};
@@ -592,7 +599,7 @@ Views.laporan = function () {
 
 /* ---------- Pengaturan ---------- */
 Views.setelan = function () {
-  const s = DB.data.settings;
+  const s = DB.data.settings, g = GH.cfg();
   $('#view').html(`<h4 class="mb-3">Pengaturan</h4><div class="row g-3">
   <div class="col-lg-6"><div class="card"><div class="card-body"><h6>Profil Toko (untuk struk)</h6><div class="row g-2">${field('Nama Toko', input('s_name', s.store))}${field('Alamat / Telp', input('s_addr', s.address))}${field('Footer Struk', input('s_foot', s.footer))}</div>
     <button class="btn btn-primary mt-3" data-act="saveProfile">Simpan</button></div></div></div>
@@ -602,6 +609,16 @@ Views.setelan = function () {
     <p class="small text-muted">Data hanya ada di browser ini. Unduh backup berkala — file tetap terenkripsi dan hanya bisa dibuka dengan passcode saat backup dibuat.</p>
     <button class="btn btn-outline-primary" data-act="backup"><i class="fa-solid fa-download me-1"></i>Unduh Backup</button>
     <label class="btn btn-outline-secondary mb-0"><i class="fa-solid fa-upload me-1"></i>Restore<input type="file" id="restoreFile" accept=".json" hidden></label></div></div></div>
+  <div class="col-12"><div class="card"><div class="card-body"><h6><i class="fa-brands fa-github me-1"></i>Sinkronisasi ke GitHub</h6>
+    <p class="small text-muted mb-2">Database (tetap <b>terenkripsi</b>) di-push sebagai satu file JSON ke repo lewat GitHub API, mirip admin panel SPPG. Token disimpan terenkripsi di perangkat ini dan <b>tidak ikut</b> ter-push.</p>
+    <div class="row g-2">${field('Owner', input('g_owner', g.owner), 'col-6 col-md-3')}${field('Repo', input('g_repo', g.repo), 'col-6 col-md-3')}${field('Branch', input('g_branch', g.branch), 'col-6 col-md-2')}${field('Path file', input('g_path', g.path), 'col-6 col-md-4')}
+    ${field('Personal Access Token' + (g.token ? ' <span class="text-success">(tersimpan)</span>' : ''), input('g_token', '', 'password', 'placeholder="' + (g.token ? 'kosongkan = pakai yang tersimpan' : 'github_pat_...') + '" autocomplete="off"'), 'col-md-8')}
+    <div class="col-md-4 d-flex align-items-end"><div class="form-check"><input class="form-check-input" type="checkbox" id="g_auto" ${g.auto ? 'checked' : ''}><label class="form-check-label small" for="g_auto">Auto-push 15 dtk setelah perubahan</label></div></div></div>
+    <div class="small text-muted mt-2">Token: GitHub → Settings → Developer settings → Fine-grained tokens → pilih <b>hanya repo ini</b> → Permissions: <b>Contents: Read and write</b>.<br>Terakhir push: ${g.last ? new Date(g.last).toLocaleString('id-ID') : '-'}</div>
+    <div class="alert alert-warning py-2 small mt-2 mb-2"><i class="fa-solid fa-triangle-exclamation me-1"></i>Repo GitHub Pages bersifat publik, jadi file data bisa diunduh siapa saja. Isinya aman hanya jika passcode kuat — <b>ganti passcode 8 digit dengan passphrase panjang</b> sebelum push.</div>
+    <button class="btn btn-primary" data-act="ghSave">Simpan Konfigurasi</button>
+    <button class="btn btn-success" data-act="ghPush"><i class="fa-solid fa-cloud-arrow-up me-1"></i>Push ke GitHub</button>
+    <button class="btn btn-outline-primary" data-act="ghPull"><i class="fa-solid fa-cloud-arrow-down me-1"></i>Tarik dari GitHub</button></div></div></div>
   <div class="col-12"><div class="card"><div class="card-body"><h6>Editor Data (JSON)</h6>
     <p class="small text-muted">Lihat dan ubah seluruh database langsung sebagai JSON. Setelah disimpan, data otomatis dienkripsi ulang. Hati-hati: struktur yang salah bisa merusak laporan.</p>
     <button class="btn btn-dark" data-act="jsonEdit"><i class="fa-solid fa-code me-1"></i>Edit JSON</button>
@@ -616,7 +633,9 @@ Views.setelan = function () {
     const f = this.files[0]; if (!f) return; const r = new FileReader();
     r.onload = () => modal('Restore Backup', `<p class="small">Data saat ini akan <b>diganti</b>. Masukkan passcode milik backup tersebut.</p>${input('r_pass', '', 'password', 'placeholder="Passcode backup"')}`, {
       ok: 'Restore', onOk: async () => {
+        const gh = DB.data.settings.gh;
         if (!(await DB.importText(r.result, val('r_pass')))) { toast('Passcode salah / file tidak valid', 'danger'); return false; }
+        DB.data.settings.gh = gh; await DB.save(); await DB.remember();
         toast('Restore berhasil'); route();
       }
     });
@@ -628,12 +647,37 @@ Act.changePass = async () => {
   if (!(await DB.verify(val('o_pass')))) return toast('Passcode lama salah', 'danger');
   const n = val('n_pass'); if (n.length < 6) return toast('Passcode baru minimal 6 karakter', 'danger');
   if (n !== val('n_pass2')) return toast('Ulangi passcode tidak sama', 'danger');
-  await DB.changePass(n); toast('Passcode diganti. Gunakan yang baru saat login berikutnya.'); Views.setelan();
+  await DB.changePass(n); await DB.remember(); toast('Passcode diganti. Gunakan yang baru saat login berikutnya.'); Views.setelan();
 };
-Act.backup = () => download(`diankei-backup-${today()}.json`, DB.exportText());
+Act.backup = async () => download(`diankei-backup-${today()}.json`, await DB.exportSafe());
 Act.resetAll = () => modal('Hapus Semua Data', `<p class="text-danger">Semua produk, transaksi, kas, hutang & tagihan akan hilang permanen. Ketik <b>HAPUS</b> untuk melanjutkan.</p>${input('x_conf')}`, {
   ok: 'Hapus Permanen', onOk: async () => { if (val('x_conf') !== 'HAPUS') { toast('Ketik HAPUS', 'danger'); return false; } await DB.reset(); App.cart = []; lock(); toast('Data direset. Passcode kembali ke bawaan.', 'warning'); }
 });
+/* ---- GitHub sync ---- */
+const plainData = () => { const d = JSON.parse(JSON.stringify(DB.data)); delete d.settings.gh; return d; };
+function ghRead() {
+  const g = GH.cfg(), t = val('g_token').trim();
+  Object.assign(g, { owner: val('g_owner').trim(), repo: val('g_repo').trim(), branch: val('g_branch').trim() || 'main', path: val('g_path').trim().replace(/^\/+/, ''), auto: $('#g_auto').is(':checked') });
+  if (t) g.token = t; return g;
+}
+Act.ghSave = async () => { ghRead(); await DB.save(); toast('Konfigurasi GitHub tersimpan'); Views.setelan(); };
+Act.ghPush = async function (_, el) {
+  ghRead(); await DB.save(); const b = $(el).prop('disabled', true);
+  try { await GH.push(); toast('Data berhasil di-push ke GitHub'); Views.setelan(); }
+  catch (e) { toast(e.message, 'danger'); } finally { b.prop('disabled', false); }
+};
+Act.ghPull = async function () {
+  ghRead(); await DB.save();
+  let text; try { text = await GH.pull(); JSON.parse(text); } catch (e) { return toast('Gagal menarik: ' + e.message, 'danger'); }
+  modal('Tarik dari GitHub', '<p class="small">Data di perangkat ini akan <b>diganti</b> dengan versi GitHub. Masukkan passcode milik data tersebut.</p>' + input('pl_pass', '', 'password', 'placeholder="Passcode"'), {
+    ok: 'Tarik & Ganti', onOk: async () => {
+      const gh = DB.data.settings.gh;
+      if (!(await DB.importText(text, val('pl_pass')))) { toast('Passcode salah / file tidak valid', 'danger'); return false; }
+      DB.data.settings.gh = gh; await DB.save(); await DB.remember(); toast('Data ditarik dari GitHub'); route();
+    }
+  });
+};
+
 /* ---- Editor JSON ---- */
 async function jsonApply(text) {
   let o; try { o = JSON.parse(text); } catch (e) { toast('JSON tidak valid: ' + e.message, 'danger'); return false; }
@@ -642,19 +686,20 @@ async function jsonApply(text) {
   for (const k of ['products', 'sales', 'purchases', 'debts', 'bills', 'cash'])
     if (o[k] === undefined) o[k] = base[k]; else if (!Array.isArray(o[k])) { toast('"' + k + '" harus berupa array', 'danger'); return false; }
   o.settings = { ...base.settings, ...(o.settings || {}) }; o.seq = o.seq || {};
+  o.settings.gh = DB.data.settings.gh;   // token GitHub tidak pernah tampil/berubah lewat editor
   const bad = o.cash.find(c => !['kecil', 'besar'].includes(c.account) || !['in', 'out'].includes(c.type) || !isFinite(c.amount));
   if (bad) { toast('Ada mutasi kas dengan account/type/amount tidak valid', 'danger'); return false; }
   DB.data = o; await DB.save(); toast('Data JSON disimpan & dienkripsi'); route(); return true;
 }
 Act.jsonEdit = () => {
   modal('Editor Database (JSON)', `<div class="alert alert-warning py-2 small mb-2">Backup dulu sebelum mengubah. Field uang berupa angka (tanpa titik/koma). Kas hanya: <code>kecil</code> / <code>besar</code>, tipe: <code>in</code> / <code>out</code>.</div>
-    <textarea id="jsonTa" class="form-control" spellcheck="false" style="font-family:monospace;font-size:.8rem;height:55vh;white-space:pre">${esc(JSON.stringify(DB.data, null, 2))}</textarea>
+    <textarea id="jsonTa" class="form-control" spellcheck="false" style="font-family:monospace;font-size:.8rem;height:55vh;white-space:pre">${esc(JSON.stringify(plainData(), null, 2))}</textarea>
     <div class="mt-2"><button class="btn btn-sm btn-outline-secondary" id="jsonFmt" type="button">Rapikan / Cek</button> <span id="jsonMsg" class="small ms-2"></span></div>`, {
     size: 'modal-xl', ok: 'Simpan JSON', onOk: async () => (await jsonApply(val('jsonTa'))) === true
   });
   $('#jsonFmt').on('click', () => { try { $('#jsonTa').val(JSON.stringify(JSON.parse(val('jsonTa')), null, 2)); $('#jsonMsg').text('JSON valid').attr('class', 'small ms-2 text-success'); } catch (e) { $('#jsonMsg').text(e.message).attr('class', 'small ms-2 text-danger'); } });
 };
-Act.jsonExport = () => confirmBox('File ekspor <b>tidak terenkripsi</b> (teks biasa). Simpan di tempat aman. Lanjut?', () => download('diankei-data-' + today() + '.json', JSON.stringify(DB.data, null, 2)), 'Ekspor');
+Act.jsonExport = () => confirmBox('File ekspor <b>tidak terenkripsi</b> (teks biasa). Simpan di tempat aman. Lanjut?', () => download('diankei-data-' + today() + '.json', JSON.stringify(plainData(), null, 2)), 'Ekspor');
 Act.lock = lock;
 
 /* ===================== Event delegation ===================== */
